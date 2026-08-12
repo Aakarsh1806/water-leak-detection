@@ -21,16 +21,16 @@ def response(ts=1_754_131_200):
     }
 
 
-def configured_notifier(transport, notify_replay=False):
+def configured_notifier(transport, notify_mock=True):
     return WhatsAppNotifier(
         account_sid="AC_test", auth_token="secret_test_token",
         from_number="+14155238886", to_number="+919999999999",
-        content_sid="HX_test", enabled=True, notify_replay=notify_replay,
+        content_sid="HX_test", enabled=True, notify_mock=notify_mock,
         transport=transport, executor=ImmediateExecutor(),
     )
 
 
-def test_twilio_template_payload_uses_zone_and_event_time():
+def test_twilio_template_payload_contains_clear_leak_details():
     calls = []
     notifier = configured_notifier(lambda form: calls.append(form) or {"sid": "SM_test"})
     assert notifier.enqueue(alert()) is True
@@ -38,7 +38,9 @@ def test_twilio_template_payload_uses_zone_and_event_time():
     assert calls[0]["To"] == "whatsapp:+919999999999"
     assert calls[0]["ContentSid"] == "HX_test"
     variables = json.loads(calls[0]["ContentVariables"])
-    assert variables["1"] == "Branch_A"
+    assert variables["1"] == "LEAK DETECTED — Branch_A"
+    assert "Rate:" in variables["2"]
+    assert "Confidence:" in variables["2"]
     assert "2025" in variables["2"]
 
 
@@ -50,11 +52,30 @@ def test_duplicate_alert_id_is_sent_only_once():
     assert len(calls) == 1
 
 
-def test_replay_notifications_are_opt_in():
+def test_direct_body_starts_with_a_clear_leak_alert():
     calls = []
-    notifier = configured_notifier(lambda form: calls.append(form) or {"sid": "SM_test"})
-    assert notifier.enqueue(alert(source="replay")) is False
+    notifier = WhatsAppNotifier(
+        account_sid="AC_test", auth_token="secret_test_token",
+        from_number="+14155238886", to_number="+919999999999",
+        enabled=True, notify_mock=True, use_content_template=False,
+        transport=lambda form: calls.append(form) or {"sid": "SM_test"},
+        executor=ImmediateExecutor(),
+    )
+    assert notifier.enqueue(alert(source="mock")) is True
+    assert calls[0]["Body"].startswith("🚨 LEAK DETECTED")
+    assert "Location: Branch_A" in calls[0]["Body"]
+    assert "ContentSid" not in calls[0]
+
+
+def test_mock_notifications_follow_explicit_configuration():
+    calls = []
+    notifier = configured_notifier(lambda form: calls.append(form) or {"sid": "SM_test"}, notify_mock=False)
+    assert notifier.enqueue(alert(source="mock")) is False
     assert calls == []
+
+    enabled = configured_notifier(lambda form: calls.append(form) or {"sid": "SM_test"})
+    assert enabled.enqueue(alert(source="mock")) is True
+    assert len(calls) == 1
 
 
 def test_alert_service_queues_only_on_incident_creation():

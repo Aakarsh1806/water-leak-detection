@@ -60,7 +60,7 @@ class MockTelemetrySource(TelemetrySource):
         self._stop = threading.Event()
         self._running = True
         if self.persist_ground_truth and self.run_id:
-            self._write_run_metadata()
+            self.persist_ground_truth = self._write_run_metadata()
         self._thread = threading.Thread(target=self._play, args=(ingestor,), daemon=True)
         self._thread.start()
         logger.info(
@@ -104,8 +104,9 @@ class MockTelemetrySource(TelemetrySource):
         ingestor.reset()
         generator = MockTelemetryGenerator(self.scenario)
         if self.persist_ground_truth and self.run_id:
-            self._write_run_metadata()
-            self._write_ground_truth(generator)
+            self.persist_ground_truth = self._write_run_metadata()
+            if self.persist_ground_truth:
+                self.persist_ground_truth = self._write_ground_truth(generator)
 
         tp = fp = fn = tn = 0
         first_detection_offset = None
@@ -117,7 +118,10 @@ class MockTelemetrySource(TelemetrySource):
             if response is None:
                 continue  # rejected payload — counts as neither
             detected = bool(response["is_alarm"])
-            truth = bool(payload["solenoid_state"])
+            # The physical rig has no solenoid. Ground truth is defined by the
+            # scenario's configured clamp-open windows, not a retired payload
+            # field.
+            truth = any(leak.is_active_at(float(offset)) for leak in self.scenario.leaks)
             if detected and truth:
                 tp += 1
                 if first_detection_offset is None:
@@ -171,30 +175,44 @@ class MockTelemetrySource(TelemetrySource):
 
     # --- persistence ------------------------------------------------------
     def _write_run_metadata(self):
-        db = get_db()
-        db.experiment_runs.delete_many({"run_id": self.run_id})
-        db.experiment_runs.insert_one({
-            "run_id": self.run_id,
-            "operator": "mock",
-            "date": time.strftime("%Y-%m-%d"),
-            "location": self.scenario.expect_zone or "Main_Trunk",
-            "leak_size_lpm": max((l.rate_lpm for l in self.scenario.leaks), default=0.0),
-            "pump_mode": "Constant 12V",
-            "notes": self.scenario.description,
-            "scenario_id": self.scenario.id,
-            # The tag that keeps synthetic runs out of operational KPIs.
-            "source": "mock",
-            "status": "COMPLETED",
-        })
+        try:
+            db = get_db()
+            db.experiment_runs.delete_many({"run_id": self.run_id})
+            db.experiment_runs.insert_one({
+                "run_id": self.run_id,
+                "operator": "mock",
+                "date": time.strftime("%Y-%m-%d"),
+                "location": self.scenario.expect_zone or "Main_Trunk",
+                "leak_size_lpm": max((l.rate_lpm for l in self.scenario.leaks), default=0.0),
+                "pump_mode": "Constant 12V",
+                "notes": self.scenario.description,
+                "scenario_id": self.scenario.id,
+                # The tag that keeps synthetic runs out of operational KPIs.
+                "source": "mock",
+                "status": "COMPLETED",
+            })
+            return True
+        except Exception as exc:
+            logger.warning(
+                f"[MockSource] MongoDB unavailable; streaming '{self.scenario.id}' without persistence: {exc}"
+            )
+            return False
 
     def _write_ground_truth(self, generator: MockTelemetryGenerator):
-        db = get_db()
-        db.leak_events.delete_many({"run_id": self.run_id})
-        db.telemetry.delete_many({"run_id": self.run_id})
-        db.detections.delete_many({"run_id": self.run_id})
-        events = generator.ground_truth_events()
-        for e in events:
-            db.leak_events.insert_one({**e, "run_id": self.run_id, "source": "mock"})
+        try:
+            db = get_db()
+            db.leak_events.delete_many({"run_id": self.run_id})
+            db.telemetry.delete_many({"run_id": self.run_id})
+            db.detections.delete_many({"run_id": self.run_id})
+            events = generator.ground_truth_events()
+            for e in events:
+                db.leak_events.insert_one({**e, "run_id": self.run_id, "source": "mock"})
+            return True
+        except Exception as exc:
+            logger.warning(
+                f"[MockSource] Could not persist ground truth for '{self.scenario.id}': {exc}"
+            )
+            return False
 
     def describe(self) -> dict:
         return {

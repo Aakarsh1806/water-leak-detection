@@ -28,16 +28,21 @@ def _as_bool(value: str | None, default: bool = False) -> bool:
 class WhatsAppNotifier:
     def __init__(self, account_sid: str = "", auth_token: str = "", from_number: str = "",
                  to_number: str = "", content_sid: str = "", enabled: bool = False,
-                 notify_replay: bool = False, timeout_sec: float = 8.0,
-                 variable_1: str = "{zone}", variable_2: str = "{event_time}",
+                 notify_mock: bool = False, notify_replay: bool | None = None,
+                 timeout_sec: float = 8.0,
+                 use_content_template: bool = True,
+                 variable_1: str = "LEAK DETECTED — {zone}",
+                 variable_2: str = "Rate: {leak_rate} L/min | Confidence: {confidence_tier} ({likelihood}%) | {event_time}",
                  transport=None, executor=None):
         self.account_sid = account_sid.strip()
         self.auth_token = auth_token.strip()
         self.from_number = self._whatsapp_number(from_number)
         self.to_number = self._whatsapp_number(to_number)
         self.content_sid = content_sid.strip()
+        self.use_content_template = bool(use_content_template)
         self.enabled = bool(enabled)
-        self.notify_replay = bool(notify_replay)
+        # ``notify_replay`` is a migration alias from the retired third mode.
+        self.notify_mock = bool(notify_mock if notify_replay is None else notify_replay)
         self.timeout_sec = float(timeout_sec)
         self.variable_1 = variable_1
         self.variable_2 = variable_2
@@ -69,10 +74,13 @@ class WhatsAppNotifier:
             to_number=os.getenv("TWILIO_WHATSAPP_TO", ""),
             content_sid=os.getenv("TWILIO_CONTENT_SID", ""),
             enabled=enabled,
-            notify_replay=_as_bool(os.getenv("TWILIO_NOTIFY_REPLAY"), False),
+            use_content_template=_as_bool(os.getenv("TWILIO_USE_CONTENT_TEMPLATE"), True),
+            notify_mock=_as_bool(
+                os.getenv("TWILIO_NOTIFY_MOCK", os.getenv("TWILIO_NOTIFY_REPLAY")), True
+            ),
             timeout_sec=float(os.getenv("TWILIO_TIMEOUT_SEC", "8")),
-            variable_1=os.getenv("TWILIO_CONTENT_VARIABLE_1", "{zone}"),
-            variable_2=os.getenv("TWILIO_CONTENT_VARIABLE_2", "{event_time}"),
+            variable_1=os.getenv("TWILIO_CONTENT_VARIABLE_1", "LEAK DETECTED — {zone}"),
+            variable_2=os.getenv("TWILIO_CONTENT_VARIABLE_2", "Rate: {leak_rate} L/min | Confidence: {confidence_tier} ({likelihood}%) | {event_time}"),
         )
         if enabled:
             missing = notifier.missing_configuration()
@@ -89,7 +97,7 @@ class WhatsAppNotifier:
             "TWILIO_AUTH_TOKEN": self.auth_token,
             "TWILIO_WHATSAPP_FROM": self.from_number,
             "TWILIO_WHATSAPP_TO": self.to_number,
-            "TWILIO_CONTENT_SID": self.content_sid,
+            **({"TWILIO_CONTENT_SID": self.content_sid} if self.use_content_template else {}),
         }
         return [name for name, value in values.items() if not value]
 
@@ -97,7 +105,9 @@ class WhatsAppNotifier:
         """Queue one notification per alert ID and return whether it was queued."""
         if not self.enabled:
             return False
-        if alert.get("source") == "replay" and not self.notify_replay:
+        # Both mock and live sources follow the same incident path. One message
+        # is queued per incident, so an alert stream never becomes message spam.
+        if alert.get("source") != "live" and not self.notify_mock:
             return False
         alert_id = str(alert.get("alert_id") or "")
         if not alert_id:
@@ -127,17 +137,29 @@ class WhatsAppNotifier:
             "event_time": event_time,
             "likelihood": str(alert.get("likelihood_score") or "unknown"),
             "leak_rate": str(alert.get("peak_leak_rate_lpm") or alert.get("leak_rate_lpm") or "unknown"),
-        }
-        variables = {
-            "1": self.variable_1.format_map(context),
-            "2": self.variable_2.format_map(context),
+            "confidence_tier": str(alert.get("confidence_tier") or "UNKNOWN"),
+            "methods": ", ".join(alert.get("active_methods") or []) or "sensor fusion",
         }
         form = {
             "From": self.from_number,
             "To": self.to_number,
-            "ContentSid": self.content_sid,
-            "ContentVariables": json.dumps(variables, separators=(",", ":")),
         }
+        if self.use_content_template:
+            variables = {
+                "1": self.variable_1.format_map(context),
+                "2": self.variable_2.format_map(context),
+            }
+            form["ContentSid"] = self.content_sid
+            form["ContentVariables"] = json.dumps(variables, separators=(",", ":"))
+        else:
+            form["Body"] = (
+                f"🚨 LEAK DETECTED\n"
+                f"Location: {context['zone']}\n"
+                f"Estimated leak rate: {context['leak_rate']} L/min\n"
+                f"Confidence: {context['confidence_tier']} ({context['likelihood']}%)\n"
+                f"Detected: {context['event_time']}\n"
+                "Action: Inspect the pipeline and verify in the field."
+            )
         response = self._transport(form)
         sid = response.get("sid") if isinstance(response, dict) else None
         if not sid:

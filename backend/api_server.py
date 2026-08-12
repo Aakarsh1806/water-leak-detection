@@ -152,9 +152,14 @@ def _switch_mode(mode: str, scenario_id: str = None, speed: float = 4.0, loop: b
         # monotonically like a rig; scripted scenarios keep scenario-relative
         # time so they stay reproducible.
         interactive = scenario.id == "manual_control"
+        # A user selecting a scenario starts a new demonstration run. Keeping a
+        # unique run ID lets AlertService raise (and notify for) that new
+        # incident, while its per-run deduplication still prevents a looping
+        # stream from sending one WhatsApp message per telemetry sample.
+        run_id = f"MOCK_{scenario.id}_{int(time.time() * 1000)}"
         _mock_source = MockTelemetrySource(
             scenario, speed=speed, loop=loop,
-            run_id=f"MOCK_{scenario.id}",
+            run_id=run_id,
             realtime=interactive,
             persist_ground_truth=not interactive)
         _mock_source.start(_ingestor)
@@ -286,7 +291,11 @@ def evaluate_benchmark(body: dict):
 
 
 _ZONE_CONFIDENCE_NUMERIC = {"HIGH": 0.9, "MEDIUM": 0.6, "LOW": 0.3, "NONE": 0.0}
-_ZONE_ISOLATION_VALVE = {"Branch_A": "SOLENOID_VALVE_2", "Branch_B": "SOLENOID_VALVE_3", "Main_Trunk": "MAIN_ISOLATION_VALVE"}
+_ZONE_ISOLATION_VALVE = {
+    "Branch_A": "BRANCH_A_PINCH_SERVO",
+    "Branch_B": None,
+    "Main_Trunk": None,
+}
 
 
 @app.get("/api/localization/current")
@@ -315,25 +324,18 @@ def _publish_command(payload: dict) -> tuple[bool, str]:
 
 @app.post("/api/leak/toggle", dependencies=[Depends(require_api_key)])
 def leak_toggle(body: dict):
-    """Bench controls — the SAME operator actions in both modes.
+    """Control mock injection or publish a firmware-supported live pump command.
 
-    The two modes differ only in what the command reaches:
-      * Live Sensor Mode  → publishes to `rig/cmd`, actuating the real valve.
-      * Mock Data Mode    → mutates the generator's leak state, so the next
-                            synthesized sample already reflects it.
-
-    Either way the resulting telemetry travels the identical
-    ingest → validate → DTO → detect → fuse → localize → alert → impact path.
-    An earlier version refused these in Mock Data Mode, reasoning that mock
-    leaks belong in the scenario. That was wrong: a generator has no hardware
-    constraint, and refusing made the mock environment un-interactive.
+    The live rig has no electronic leak valve or air-bubble actuator. Physical
+    clamp events are recorded through Experiment Control and never translated
+    into invented MQTT commands.
     """
     action = str(body.get("action", "")).upper()
 
     # --- pump ---------------------------------------------------------------
     if "pump_state" in body:
         if _mode == MODE_LIVE:
-            ok, msg = _publish_command({"cmd": "SET_PUMP", "state": "ON" if body["pump_state"] else "OFF"})
+            ok, msg = _publish_command({"pump1": bool(body["pump_state"])})
             return {"success": ok, "message": msg}
         return {"success": False,
                 "error": "Pump control is not modelled in Mock Data Mode — the generator "
@@ -341,12 +343,9 @@ def leak_toggle(body: dict):
 
     # --- air bubbles --------------------------------------------------------
     if "air_bubbles" in body:
-        if _mode == MODE_LIVE:
-            ok, msg = _publish_command({"cmd": "SET_AIR_BUBBLES", "state": "ON" if body["air_bubbles"] else "OFF"})
-            return {"success": ok, "message": msg}
         return {"success": False,
-                "error": "Air-bubble injection is a scenario fault in Mock Data Mode — "
-                         "run the 'sensor_noise' or 'sensor_fault' scenario instead."}
+                "error": "The rig has no air-bubble actuator. Use the sensor_noise or "
+                         "sensor_fault mock scenario for this test."}
 
     # --- leak valve ---------------------------------------------------------
     if action not in ("OPEN", "CLOSE"):
@@ -361,13 +360,14 @@ def leak_toggle(body: dict):
         return {"success": False, "error": "size and ramp_sec must be numbers"}
 
     if _mode == MODE_LIVE:
-        payload = ({"cmd": "SET_VALVE", "valve_id": "leak_valve_1", "state": "OPEN",
-                    "target_lpm": size, "location": location}
-                   if action == "OPEN" else
-                   {"cmd": "SET_VALVE", "valve_id": "leak_valve_1", "state": "CLOSE"})
-        ok, msg = _publish_command(payload)
-        return {"success": ok, "message": msg, "mode": _mode,
-                "target_lpm": size if action == "OPEN" else 0.0}
+        return {
+            "success": False,
+            "error": (
+                "Live leaks are physical clamp openings, not electronic valves. "
+                "Open/close the clamp by hand and timestamp it in Experiment Control."
+            ),
+            "mode": _mode,
+        }
 
     if _mock_source is None:
         return {"success": False, "error": "No mock stream is running. Start one from Mock Scenarios."}
@@ -727,9 +727,33 @@ def detectors_config():
     """The fusion weights actually in force, so the UI can display the formula
     it is really running rather than a hand-copied version of it."""
     engine = FusionEngine()
+    # Weights are keyed by every known channel, but only the ones this mode
+    # actually builds should be published — otherwise live mode advertises a
+    # pressure weight for a channel it never constructs.
+    active_methods = _ingestor.pipeline.detector_manager.methods()
+    weights = {k: v for k, v in engine.weights.items() if k in active_methods}
+
+    # Channel availability is a STARTUP property, not a per-sample one. Publishing
+    # it here means the dashboard can show why acoustic_ml is withheld in live
+    # mode even before any telemetry has arrived — which is exactly the state a
+    # rig sits in before the ESP32 first reports.
+    ml = _ingestor.pipeline.detector_manager.acoustic_ml_detector.describe()
+
     return {
-        "weights": engine.weights,
-        "formula": " + ".join(f"{w:.2f}·{k}" for k, w in engine.weights.items()),
+        "mode": _mode,
+        "channels": active_methods,
+        "channel_count": len(active_methods),
+        "acoustic_ml": {
+            "enabled": ml["enabled"],
+            "available": ml["available"],
+            "unavailable_reason": ml["unavailable_reason"],
+            "awaiting_physical_training": bool(
+                ml["unavailable_reason"]
+                and "refused in live mode" in ml["unavailable_reason"]),
+            "bundle_note": (ml["bundle"] or {}).get("note"),
+        },
+        "weights": weights,
+        "formula": " + ".join(f"{w:.2f}·{k}" for k, w in weights.items()),
         "thresholds": {
             "mass_balance_sigma": thresholds_loader.get("mass_balance.sigma_threshold", 3.0),
             "mass_balance_persistence_samples": thresholds_loader.get("mass_balance.persistence_seconds", 5),
