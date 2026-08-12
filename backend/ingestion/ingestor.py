@@ -254,11 +254,20 @@ class TelemetryIngestor:
             self.sample_count += 1
 
         if self.persist:
-            self.telemetry_repo.save_sample(
-                dto, run_id=effective_run_id,
-                extra={"source": self.source_name},
-            )
-            self.detection_repo.save_response(response, run_id=effective_run_id)
+            try:
+                self.telemetry_repo.save_sample(
+                    dto, run_id=effective_run_id,
+                    extra={"source": self.source_name},
+                )
+                self.detection_repo.save_response(response, run_id=effective_run_id)
+            except Exception as exc:
+                # Mock and live detection are useful even when the optional
+                # local database is down. Keep the pipeline and notification
+                # path alive, and avoid retrying an unavailable MongoDB at 1 Hz.
+                self.persist = False
+                logger.warning(
+                    f"[Ingestor:{self.source_name}] persistence disabled; continuing in memory: {exc}"
+                )
 
         self.alerts.ingest(response, source=self.source_name, run_id=effective_run_id)
         return response

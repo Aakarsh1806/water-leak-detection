@@ -152,9 +152,14 @@ def _switch_mode(mode: str, scenario_id: str = None, speed: float = 4.0, loop: b
         # monotonically like a rig; scripted scenarios keep scenario-relative
         # time so they stay reproducible.
         interactive = scenario.id == "manual_control"
+        # A user selecting a scenario starts a new demonstration run. Keeping a
+        # unique run ID lets AlertService raise (and notify for) that new
+        # incident, while its per-run deduplication still prevents a looping
+        # stream from sending one WhatsApp message per telemetry sample.
+        run_id = f"MOCK_{scenario.id}_{int(time.time() * 1000)}"
         _mock_source = MockTelemetrySource(
             scenario, speed=speed, loop=loop,
-            run_id=f"MOCK_{scenario.id}",
+            run_id=run_id,
             realtime=interactive,
             persist_ground_truth=not interactive)
         _mock_source.start(_ingestor)
